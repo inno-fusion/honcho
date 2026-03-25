@@ -190,6 +190,74 @@ async def query_documents_most_derived(
     return result.scalars().all()
 
 
+def _mmr_rerank(
+    query_embedding: list[float],
+    documents: list["models.Document"],
+    top_k: int,
+    lambda_param: float = 0.5,
+) -> list["models.Document"]:
+    """
+    Re-rank documents using Maximal Marginal Relevance (MMR).
+
+    Balances relevance to query with diversity among selected results.
+    At each step, selects the document that maximizes:
+        lambda * similarity(doc, query) - (1 - lambda) * max_similarity(doc, selected)
+
+    Args:
+        query_embedding: The query embedding vector
+        documents: Candidate documents (must have .embedding attribute)
+        top_k: Number of documents to return
+        lambda_param: Trade-off between relevance (1.0) and diversity (0.0).
+                      Default 0.5 gives equal weight to both.
+
+    Returns:
+        Re-ranked list of documents
+    """
+    import numpy as np
+
+    if len(documents) <= top_k:
+        return documents
+
+    q_emb = np.array(query_embedding)
+    doc_embs = np.array([doc.embedding for doc in documents])
+
+    # Compute cosine similarities to query (1 - cosine_distance)
+    q_norm = q_emb / (np.linalg.norm(q_emb) + 1e-10)
+    d_norms = doc_embs / (np.linalg.norm(doc_embs, axis=1, keepdims=True) + 1e-10)
+    query_sims = d_norms @ q_norm  # shape: (n_docs,)
+
+    selected_indices: list[int] = []
+    remaining = set(range(len(documents)))
+
+    for _ in range(top_k):
+        best_idx = -1
+        best_score = -float("inf")
+
+        for idx in remaining:
+            relevance = float(query_sims[idx])
+
+            # Max similarity to already-selected documents
+            if selected_indices:
+                selected_embs = d_norms[selected_indices]
+                diversity_penalty = float(np.max(selected_embs @ d_norms[idx]))
+            else:
+                diversity_penalty = 0.0
+
+            score = lambda_param * relevance - (1 - lambda_param) * diversity_penalty
+
+            if score > best_score:
+                best_score = score
+                best_idx = idx
+
+        if best_idx == -1:
+            break
+
+        selected_indices.append(best_idx)
+        remaining.discard(best_idx)
+
+    return [documents[i] for i in selected_indices]
+
+
 async def query_documents(
     db: AsyncSession,
     workspace_name: str,
@@ -201,9 +269,12 @@ async def query_documents(
     max_distance: float | None = None,
     top_k: int = 5,
     embedding: list[float] | None = None,
+    mmr: bool = True,
+    mmr_lambda: float = 0.5,
+    mmr_candidates_multiplier: int = 4,
 ) -> Sequence[models.Document]:
     """
-    Query documents using semantic similarity.
+    Query documents using semantic similarity with optional MMR diversity re-ranking.
 
     Args:
         db: Database session
@@ -215,6 +286,9 @@ async def query_documents(
         max_distance: Maximum cosine distance for results
         top_k: Number of results to return
         embedding: Optional pre-computed embedding for the query (avoids extra API call if possible)
+        mmr: Whether to apply Maximal Marginal Relevance re-ranking for diversity (default: True)
+        mmr_lambda: MMR trade-off between relevance and diversity (0.0-1.0, default: 0.5)
+        mmr_candidates_multiplier: Fetch this many times top_k candidates for MMR re-ranking
 
     Returns:
         Sequence of matching documents
@@ -227,6 +301,9 @@ async def query_documents(
             raise ValidationException(
                 f"Query exceeds maximum token limit of {settings.MAX_EMBEDDING_TOKENS}."
             ) from e
+
+    # Determine candidate pool size for MMR
+    fetch_limit = top_k * mmr_candidates_multiplier if mmr else top_k
 
     # Query Postgres directly when using pgvector OR during migration (not yet migrated)
     # This ensures we use pgvector as source of truth until migration is complete
@@ -248,10 +325,14 @@ async def query_documents(
         stmt = apply_filter(stmt, models.Document, filters)
         stmt = stmt.order_by(
             models.Document.embedding.cosine_distance(embedding)
-        ).limit(top_k)
+        ).limit(fetch_limit)
 
         result = await db.execute(stmt)
-        return list(result.scalars().all())
+        candidates = list(result.scalars().all())
+
+        if mmr and len(candidates) > top_k:
+            return _mmr_rerank(embedding, candidates, top_k, mmr_lambda)
+        return candidates[:top_k]
 
     # FALLBACK: Use external vector store (Turbopuffer, LanceDB)
     external_vector_store = get_external_vector_store()
@@ -277,7 +358,7 @@ async def query_documents(
     vector_results = await external_vector_store.query(
         namespace,
         embedding,
-        top_k=top_k,
+        top_k=fetch_limit,
         max_distance=max_distance,
         filters=vector_filters if vector_filters else None,
     )
@@ -310,7 +391,9 @@ async def query_documents(
         if vr.id in documents:
             ordered_docs.append(documents[vr.id])
 
-    return ordered_docs
+    if mmr and len(ordered_docs) > top_k:
+        return _mmr_rerank(embedding, ordered_docs, top_k, mmr_lambda)
+    return ordered_docs[:top_k]
 
 
 async def create_documents(
