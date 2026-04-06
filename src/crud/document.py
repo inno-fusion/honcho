@@ -198,6 +198,72 @@ def _uses_pgvector() -> bool:
     )
 
 
+def _mmr_rerank(
+    query_embedding: list[float],
+    documents: list["models.Document"],
+    top_k: int,
+    lambda_param: float = 0.5,
+) -> list["models.Document"]:
+    """
+    Re-rank documents using Maximal Marginal Relevance (MMR).
+
+    Balances relevance to query with diversity among selected results.
+    At each step, selects the document that maximizes:
+        lambda * similarity(doc, query) - (1 - lambda) * max_similarity(doc, selected)
+
+    Args:
+        query_embedding: The query embedding vector
+        documents: Candidate documents (must have .embedding attribute)
+        top_k: Number of documents to return
+        lambda_param: Trade-off between relevance (1.0) and diversity (0.0).
+
+    Returns:
+        Re-ranked list of documents
+    """
+    import numpy as np
+
+    if len(documents) <= top_k:
+        return documents
+
+    q_emb = np.array(query_embedding)
+    doc_embs = np.array([doc.embedding for doc in documents])
+
+    # Compute cosine similarities to query (1 - cosine_distance)
+    q_norm = q_emb / (np.linalg.norm(q_emb) + 1e-10)
+    d_norms = doc_embs / (np.linalg.norm(doc_embs, axis=1, keepdims=True) + 1e-10)
+    query_sims = d_norms @ q_norm
+
+    selected_indices: list[int] = []
+    remaining = set(range(len(documents)))
+
+    for _ in range(top_k):
+        best_idx = -1
+        best_score = -float("inf")
+
+        for idx in remaining:
+            relevance = float(query_sims[idx])
+
+            if selected_indices:
+                selected_embs = d_norms[selected_indices]
+                diversity_penalty = float(np.max(selected_embs @ d_norms[idx]))
+            else:
+                diversity_penalty = 0.0
+
+            score = lambda_param * relevance - (1 - lambda_param) * diversity_penalty
+
+            if score > best_score:
+                best_score = score
+                best_idx = idx
+
+        if best_idx == -1:
+            break
+
+        selected_indices.append(best_idx)
+        remaining.discard(best_idx)
+
+    return [documents[i] for i in selected_indices]
+
+
 async def query_external_vector_document_ids(
     workspace_name: str,
     observer: str,
@@ -206,6 +272,7 @@ async def query_external_vector_document_ids(
     top_k: int = 5,
     max_distance: float | None = None,
     filters: dict[str, Any] | None = None,
+    candidates_multiplier: int = 1,
 ) -> list[str] | None:
     """Query external vector store for document IDs sorted by similarity.
 
@@ -236,7 +303,7 @@ async def query_external_vector_document_ids(
     vector_results = await external_vector_store.query(
         namespace,
         embedding,
-        top_k=top_k,
+        top_k=top_k * candidates_multiplier,
         max_distance=max_distance,
         filters=vector_filters if vector_filters else None,
     )
@@ -284,8 +351,13 @@ async def _query_documents_pgvector(
     filters: dict[str, Any] | None,
     max_distance: float | None,
     top_k: int,
+    mmr: bool = True,
+    mmr_lambda: float = 0.5,
+    mmr_candidates_multiplier: int = 4,
 ) -> list[models.Document]:
-    """pgvector similarity search — pure DB operation."""
+    """pgvector similarity search — pure DB operation with optional MMR re-ranking."""
+    fetch_limit = top_k * mmr_candidates_multiplier if mmr else top_k
+
     stmt = (
         select(models.Document)
         .where(models.Document.workspace_name == workspace_name)
@@ -302,11 +374,15 @@ async def _query_documents_pgvector(
 
     stmt = apply_filter(stmt, models.Document, filters)
     stmt = stmt.order_by(models.Document.embedding.cosine_distance(embedding)).limit(
-        top_k
+        fetch_limit
     )
 
     result = await db.execute(stmt)
-    return list(result.scalars().all())
+    candidates = list(result.scalars().all())
+
+    if mmr and len(candidates) > top_k:
+        return _mmr_rerank(embedding, candidates, top_k, mmr_lambda)
+    return candidates[:top_k]
 
 
 async def query_documents(
@@ -380,6 +456,7 @@ async def query_documents(
             return docs
 
     # External vector store — network call first, DB only for the ID fetch
+    # Fetch extra candidates for MMR re-ranking (default 4x multiplier)
     document_ids = await query_external_vector_document_ids(
         workspace_name=workspace_name,
         observer=observer,
@@ -388,13 +465,16 @@ async def query_documents(
         top_k=top_k,
         max_distance=max_distance,
         filters=filters,
+        candidates_multiplier=4,
     )
 
     if not document_ids:
         return []
 
+    # Fetch documents and apply MMR re-ranking for diversity
+    docs: list[models.Document] = []
     if db is not None:
-        return await fetch_documents_by_ids(
+        docs = await fetch_documents_by_ids(
             db=db,
             workspace_name=workspace_name,
             observer=observer,
@@ -402,18 +482,22 @@ async def query_documents(
             document_ids=document_ids,
             filters=filters,
         )
-    async with tracked_db("query_documents.fetch") as managed_db:
-        docs = await fetch_documents_by_ids(
-            db=managed_db,
-            workspace_name=workspace_name,
-            observer=observer,
-            observed=observed,
-            document_ids=document_ids,
-            filters=filters,
-        )
-        for doc in docs:
-            managed_db.expunge(doc)
-        return docs
+    else:
+        async with tracked_db("query_documents.fetch") as managed_db:
+            docs = await fetch_documents_by_ids(
+                db=managed_db,
+                workspace_name=workspace_name,
+                observer=observer,
+                observed=observed,
+                document_ids=document_ids,
+                filters=filters,
+            )
+            for doc in docs:
+                managed_db.expunge(doc)
+
+    if len(docs) > top_k:
+        return _mmr_rerank(embedding, docs, top_k)
+    return docs[:top_k]
 
 
 async def create_documents(

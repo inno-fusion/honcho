@@ -35,24 +35,34 @@ class _EmbeddingClient:
             if not api_key:
                 raise ValueError("Gemini API key is required")
             self.client: genai.Client | AsyncOpenAI = genai.Client(api_key=api_key)
-            self.model: str = "gemini-embedding-001"
+            self.model: str = settings.LLM.EMBEDDING_MODEL or "gemini-embedding-001"
             # Gemini has a 2048 token limit
             self.max_embedding_tokens: int = min(settings.MAX_EMBEDDING_TOKENS, 2048)
             # Gemini batch size is not documented, using conservative estimate
             self.max_batch_size: int = 100
-        elif self.provider == "openrouter":
+        elif self.provider in ("openrouter", "local"):
             if api_key is None:
                 api_key = settings.LLM.OPENAI_COMPATIBLE_API_KEY
             if not api_key:
                 raise ValueError(
-                    "OpenRouter API key (LLM_OPENAI_COMPATIBLE_API_KEY) is required"
+                    "OpenRouter/local API key (LLM_OPENAI_COMPATIBLE_API_KEY) is required"
                 )
+            default_base_url = (
+                "https://openrouter.ai/api/v1"
+                if self.provider == "openrouter"
+                else "http://localhost:11434/v1"
+            )
             base_url = (
                 settings.LLM.OPENAI_COMPATIBLE_BASE_URL
-                or "https://openrouter.ai/api/v1"
+                or default_base_url
             )
             self.client = AsyncOpenAI(api_key=api_key, base_url=base_url)
-            self.model = "openai/text-embedding-3-small"
+            default_model = (
+                "openai/text-embedding-3-small"
+                if self.provider == "openrouter"
+                else "text-embedding-3-small"
+            )
+            self.model = settings.LLM.EMBEDDING_MODEL or default_model
             self.max_embedding_tokens = settings.MAX_EMBEDDING_TOKENS
             self.max_batch_size = 2048  # Same as OpenAI
         else:  # openai
@@ -87,9 +97,9 @@ class _EmbeddingClient:
             if not response.embeddings or not response.embeddings[0].values:
                 raise ValueError("No embedding returned from Gemini API")
             return response.embeddings[0].values
-        else:  # openai
+        else:  # openai, openrouter, local
             response = await self.client.embeddings.create(
-                model=self.model, input=query
+                model=self.model, input=query, dimensions=settings.VECTOR_STORE.DIMENSIONS
             )
             return response.data[0].embedding
 
@@ -122,10 +132,11 @@ class _EmbeddingClient:
                         for emb in response.embeddings:
                             if emb.values:
                                 embeddings.append(emb.values)
-                else:  # openai
+                else:  # openai, openrouter, local
                     response = await self.client.embeddings.create(
                         input=batch,
                         model=self.model,
+                        dimensions=settings.VECTOR_STORE.DIMENSIONS,
                     )
                     embeddings.extend([data.embedding for data in response.data])
             except Exception as e:
