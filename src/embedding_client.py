@@ -273,9 +273,10 @@ class _EmbeddingClient:
                                 result[item.text_id][item.chunk_index] = (
                                     embedding.values
                                 )
-                else:  # openai / openrouter
+                else:  # openai / openrouter / local
                     response = await self.client.embeddings.create(
-                        model=self.model, input=[item.text for item in batch]
+                        model=self.model, input=[item.text for item in batch],
+                        dimensions=settings.VECTOR_STORE.DIMENSIONS,
                     )
                     for item, embedding_data in zip(batch, response.data, strict=True):
                         result[item.text_id][item.chunk_index] = (
