@@ -22,6 +22,12 @@ from src.utils.work_unit import construct_work_unit_key
 logger = logging.getLogger(__name__)
 
 
+def _should_cancel_pending_dreams(message: dict[str, Any]) -> bool:
+    """Return True only for real peer activity, not cron/system messages."""
+    content = (message.get("content") or "").lstrip()
+    return not (content.startswith("[cron:") or content.startswith("[system:"))
+
+
 async def enqueue(payload: list[dict[str, Any]]) -> None:
     """
     Add message(s) to the deriver queue for processing.
@@ -37,6 +43,8 @@ async def enqueue(payload: list[dict[str, Any]]) -> None:
     if dream_scheduler and payload:
         cancelled_dreams: set[str] = set()
         for message in payload:
+            if not _should_cancel_pending_dreams(message):
+                continue
             workspace_name = message.get("workspace_name")
             peer_name = message.get("peer_name")
             if workspace_name and peer_name:

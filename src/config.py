@@ -23,7 +23,7 @@ if not os.getenv("PYTHON_DOTENV_DISABLED"):
 logger = logging.getLogger(__name__)
 
 ModelTransport = Literal["anthropic", "openai", "gemini"]
-EmbeddingTransport = Literal["openai", "gemini"]
+EmbeddingTransport = Literal["openai", "gemini", "local", "openrouter"]
 EmbeddingDimensionsMode = Literal["auto", "always", "never"]
 
 # OpenAI-compatible models that reject the `dimensions=` request parameter.
@@ -35,6 +35,8 @@ _EMBEDDING_KNOWN_REJECTING_MODELS: frozenset[str] = frozenset(
 def _default_embedding_model_for_transport(transport: EmbeddingTransport) -> str:
     if transport == "gemini":
         return "gemini-embedding-001"
+    if transport == "openrouter":
+        return "openai/text-embedding-3-small"
     return "text-embedding-3-small"
 
 
@@ -363,7 +365,7 @@ class ConfiguredEmbeddingModelSettings(BaseModel):
             and transport_value is None
         ):
             prefix, bare_model = model_value.split("/", 1)
-            if prefix in {"openai", "gemini"}:
+            if prefix in {"openai", "gemini", "local", "openrouter"}:
                 update["transport"] = prefix
                 update["model"] = bare_model
         return update
@@ -399,7 +401,7 @@ class EmbeddingModelConfig(BaseModel):
             and transport_value is None
         ):
             prefix, bare_model = model_value.split("/", 1)
-            if prefix in {"openai", "gemini"}:
+            if prefix in {"openai", "gemini", "local", "openrouter"}:
                 update["transport"] = prefix
                 update["model"] = bare_model
         return update
@@ -487,6 +489,9 @@ def _default_embedding_api_key(transport: EmbeddingTransport) -> str | None:
         return settings.LLM.OPENAI_API_KEY
     if transport == "gemini":
         return settings.LLM.GEMINI_API_KEY
+    if transport in {"local", "openrouter"}:
+        return settings.LLM.OPENAI_API_KEY or "local"
+    return None
 
 
 def resolve_embedding_model_config(
@@ -501,11 +506,17 @@ def resolve_embedding_model_config(
     if api_key is None:
         api_key = _default_embedding_api_key(configured.transport)
 
+    base_url = configured.overrides.base_url
+    if base_url is None and configured.transport == "local":
+        base_url = os.getenv("EMBEDDING_BASE_URL") or "http://host.docker.internal:11435/v1"
+    elif base_url is None and configured.transport == "openrouter":
+        base_url = "https://openrouter.ai/api/v1"
+
     return EmbeddingModelConfig(
         model=configured.model,
         transport=configured.transport,
         api_key=api_key,
-        base_url=configured.overrides.base_url,
+        base_url=base_url,
     )
 
 
@@ -850,7 +861,7 @@ class DeriverSettings(HonchoSettings):
 
     LOG_OBSERVATIONS: bool = False
 
-    MAX_INPUT_TOKENS: Annotated[int, Field(default=25000, gt=0, le=25000)] = 25000
+    MAX_INPUT_TOKENS: Annotated[int, Field(default=28000, gt=0, le=28000)] = 28000
     MAX_CUSTOM_INSTRUCTIONS_TOKENS: Annotated[
         int, Field(default=2000, ge=0, le=2000)
     ] = 2000

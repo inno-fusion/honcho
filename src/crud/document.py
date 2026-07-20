@@ -210,6 +210,61 @@ def _uses_pgvector() -> bool:
     )
 
 
+def _cosine_similarity(left: list[float], right: list[float]) -> float:
+    dot = sum(a * b for a, b in zip(left, right, strict=False))
+    left_norm = sum(a * a for a in left) ** 0.5
+    right_norm = sum(b * b for b in right) ** 0.5
+    if left_norm == 0 or right_norm == 0:
+        return 0.0
+    return dot / (left_norm * right_norm)
+
+
+def _mmr_rerank(
+    query_embedding: list[float],
+    documents: list[models.Document],
+    top_k: int,
+    lambda_param: float = 0.5,
+) -> list[models.Document]:
+    """Return a relevance/diversity mix instead of near-duplicate neighbors."""
+    candidates = [doc for doc in documents if doc.embedding is not None]
+    if len(candidates) <= top_k:
+        return documents[:top_k]
+
+    selected: list[models.Document] = []
+    remaining = candidates.copy()
+    while remaining and len(selected) < top_k:
+        best_doc: models.Document | None = None
+        best_score = -float("inf")
+        for doc in remaining:
+            doc_embedding = cast(list[float], doc.embedding)
+            relevance = _cosine_similarity(query_embedding, doc_embedding)
+            diversity_penalty = (
+                max(
+                    _cosine_similarity(doc_embedding, cast(list[float], chosen.embedding))
+                    for chosen in selected
+                    if chosen.embedding is not None
+                )
+                if selected
+                else 0.0
+            )
+            score = lambda_param * relevance - (1 - lambda_param) * diversity_penalty
+            if score > best_score:
+                best_score = score
+                best_doc = doc
+        if best_doc is None:
+            break
+        selected.append(best_doc)
+        remaining.remove(best_doc)
+
+    selected_ids = {doc.id for doc in selected}
+    for doc in documents:
+        if len(selected) >= top_k:
+            break
+        if doc.id not in selected_ids:
+            selected.append(doc)
+    return selected
+
+
 async def query_external_vector_document_ids(
     workspace_name: str,
     observer: str,
@@ -218,6 +273,7 @@ async def query_external_vector_document_ids(
     top_k: int = 5,
     max_distance: float | None = None,
     filters: dict[str, Any] | None = None,
+    candidates_multiplier: int = 4,
 ) -> list[str] | None:
     """Query external vector store for document IDs sorted by similarity.
 
@@ -248,7 +304,7 @@ async def query_external_vector_document_ids(
     vector_results = await external_vector_store.query(
         namespace,
         embedding,
-        top_k=top_k,
+        top_k=top_k * candidates_multiplier,
         max_distance=max_distance,
         filters=vector_filters if vector_filters else None,
         include_attributes=False,
@@ -297,8 +353,10 @@ async def _query_documents_pgvector(
     filters: dict[str, Any] | None,
     max_distance: float | None,
     top_k: int,
+    mmr_candidates_multiplier: int = 4,
 ) -> list[models.Document]:
-    """pgvector similarity search — pure DB operation."""
+    """pgvector similarity search — pure DB operation with MMR re-ranking."""
+    fetch_limit = top_k * mmr_candidates_multiplier
     stmt = (
         select(models.Document)
         .where(models.Document.workspace_name == workspace_name)
@@ -315,11 +373,12 @@ async def _query_documents_pgvector(
 
     stmt = apply_filter(stmt, models.Document, filters)
     stmt = stmt.order_by(models.Document.embedding.cosine_distance(embedding)).limit(
-        top_k
+        fetch_limit
     )
 
     result = await db.execute(stmt)
-    return list(result.scalars().all())
+    candidates = list(result.scalars().all())
+    return _mmr_rerank(embedding, candidates, top_k)
 
 
 async def query_documents(
@@ -408,7 +467,7 @@ async def query_documents(
         return []
 
     if db is not None:
-        return await fetch_documents_by_ids(
+        docs = await fetch_documents_by_ids(
             db=db,
             workspace_name=workspace_name,
             observer=observer,
@@ -416,6 +475,7 @@ async def query_documents(
             document_ids=document_ids,
             filters=filters,
         )
+        return _mmr_rerank(embedding, docs, top_k)
     async with tracked_db("query_documents.fetch", read_only=True) as managed_db:
         docs = await fetch_documents_by_ids(
             db=managed_db,
@@ -427,7 +487,7 @@ async def query_documents(
         )
         for doc in docs:
             managed_db.expunge(doc)
-        return docs
+        return _mmr_rerank(embedding, docs, top_k)
 
 
 def _normalize_content(content: str) -> str:

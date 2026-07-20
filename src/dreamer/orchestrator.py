@@ -373,7 +373,12 @@ DREAM: {payload.dream_type} documents for {workspace_name}/{payload.observer}/{p
                         + f"duration={result.total_duration_ms:.0f}ms"
                     )
 
-                    # Both guard fields advance together only on successful consolidation.
+                if (
+                    result is not None
+                    and result.deduction_success
+                    and result.induction_success
+                ):
+                    # Both guard fields advance together only after successful consolidation.
                     now_iso = datetime.now(timezone.utc).isoformat()
                     async with tracked_db("dream.guard_pair_write") as db:
                         collection = await crud.get_collection(
